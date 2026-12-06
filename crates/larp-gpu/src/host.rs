@@ -1952,18 +1952,46 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
+fn host_cell() -> &'static OnceLock<Option<Host>> {
+    static HOST: OnceLock<Option<Host>> = OnceLock::new();
+    &HOST
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    static HOST: OnceLock<Option<Host>> = OnceLock::new();
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    host_cell()
+        .get_or_init(|| match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref()
+}
+
+fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
+    cell.get().and_then(Option::as_ref)
+}
+
+/// The host GPU, but only if another caller has already initialized it.
+/// Telemetry must not create a device just to report optional statistics.
+pub(crate) fn host_if_initialized() -> Option<&'static Host> {
+    initialized(host_cell())
+}
+
+#[cfg(test)]
+#[test]
+fn initialized_does_not_initialize_a_cell() {
+    let cell: OnceLock<Option<u8>> = OnceLock::new();
+    assert!(initialized(&cell).is_none());
+    assert!(cell.get().is_none());
+    cell.set(Some(7)).unwrap();
+    assert_eq!(initialized(&cell), Some(&7));
+    let empty: OnceLock<Option<u8>> = OnceLock::new();
+    empty.set(None).unwrap();
+    assert!(initialized(&empty).is_none());
 }
 
 /// Native driver blob compatibility for the adapter selected by D3D12.
@@ -13427,7 +13455,7 @@ impl Meter {
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
-            if let Some(groups) = host().and_then(|h| h.video_memory_groups()) {
+            if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }
             crate::reflex::line();
