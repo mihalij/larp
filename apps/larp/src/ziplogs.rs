@@ -1,5 +1,5 @@
 //! `larp zip-logs`: bundles the latest logs and settings into a single `.zip`
-//! with the Windows username stripped out for safe bug reporting.
+//! with the Windows profile path redacted when it can be identified.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -8,16 +8,107 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
-fn sanitize_text(input: &str) -> String {
-    let mut out = input.to_owned();
-    if let Ok(user) = std::env::var("USERNAME") {
-        if user.len() >= 2 {
-            out = out.replace(&format!("C:\\Users\\{user}"), "C:\\Users\\<user>");
-            out = out.replace(&format!("c:\\users\\{user}"), "c:\\users\\<user>");
-            out = out.replace(&format!("C:/Users/{user}"), "C:/Users/<user>");
+fn path_char_eq(a: char, b: char) -> bool {
+    if matches!(a, '/' | '\\') || matches!(b, '/' | '\\') {
+        matches!(a, '/' | '\\') && matches!(b, '/' | '\\')
+    } else {
+        a.to_lowercase().eq(b.to_lowercase())
+    }
+}
+
+/// Returns the byte offset after the profile path when it matches at the start
+/// of input, ignoring case and treating slash styles as equivalent. A path
+/// match must end at a path separator, a log delimiter, or the end of the text, so "Alice" never
+/// redacts a sibling such as "Alice2".
+fn profile_path_end(input: &str, needle: &str) -> Option<usize> {
+    let mut input_chars = input.char_indices().peekable();
+    let mut needle_chars = needle.chars().peekable();
+    let mut end = 0;
+    while let Some(expected) = needle_chars.next() {
+        if matches!(expected, '/' | '\\') {
+            let (offset, actual) = input_chars.next()?;
+            if !matches!(actual, '/' | '\\') {
+                return None;
+            }
+            end = offset + actual.len_utf8();
+
+            // Treat a run of separators as one. JSON escaping can double
+            // backslashes, and UNC paths begin with two separators.
+            while needle_chars
+                .peek()
+                .copied()
+                .is_some_and(|next| matches!(next, '/' | '\\'))
+            {
+                needle_chars.next();
+            }
+            while input_chars
+                .peek()
+                .map(|(_, next)| *next)
+                .is_some_and(|next| matches!(next, '/' | '\\'))
+            {
+                let (next_offset, next) = input_chars.next()?;
+                end = next_offset + next.len_utf8();
+            }
+        } else {
+            let (offset, actual) = input_chars.next()?;
+            if !path_char_eq(actual, expected) {
+                return None;
+            }
+            end = offset + actual.len_utf8();
         }
     }
-    out
+    if input[end..]
+        .chars()
+        .next()
+        .is_some_and(|next| {
+            !matches!(
+                next,
+                '/' | '\\' | '"' | '\'' | ' ' | '\t' | '\r' | '\n' | ')' | ']' | '}' | ',' | ';' | '>'
+            )
+        })
+    {
+        return None;
+    }
+    Some(end)
+}
+
+fn redact_profile_path(input: &str, profile_path: &str) -> (String, usize) {
+    let needle = profile_path.trim_end_matches(['/', '\\']);
+    if needle.is_empty() {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    let mut replacements = 0;
+    while cursor < input.len() {
+        let found = input[cursor..]
+            .char_indices()
+            .find_map(|(offset, _)| {
+                let start = cursor + offset;
+                profile_path_end(&input[start..], needle).map(|end| (start, start + end))
+            });
+        match found {
+            Some((start, end)) => {
+                out.push_str(&input[cursor..start]);
+                out.push_str("<user>");
+                cursor = end;
+                replacements += 1;
+            }
+            None => {
+                out.push_str(&input[cursor..]);
+                break;
+            }
+        }
+    }
+    (out, replacements)
+}
+
+fn sanitize_text(input: &str, profile_path: Option<&str>) -> (String, usize) {
+    match profile_path.filter(|path| !path.trim().is_empty()) {
+        Some(path) => redact_profile_path(input, path),
+        None => (input.to_owned(), 0),
+    }
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -60,10 +151,18 @@ fn decode_text(bytes: &[u8]) -> String {
 /// Adds the file at `path`, decoded ([`decode_text`]) and redacted
 /// ([`sanitize_text`]), to `entries` as `zip_name`; a file that cannot be
 /// read is left out.
-fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
+fn add_text_file(
+    entries: &mut Vec<(String, Vec<u8>)>,
+    zip_name: String,
+    path: &Path,
+    profile_path: Option<&str>,
+) -> bool {
     if let Ok(bytes) = fs::read(path) {
-        let clean = sanitize_text(&decode_text(&bytes));
+        let (clean, redactions) = sanitize_text(&decode_text(&bytes), profile_path);
         entries.push((zip_name, clean.into_bytes()));
+        redactions != 0
+    } else {
+        false
     }
 }
 
@@ -171,13 +270,53 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'
     }
 }
 
+fn resolve_profile_path(
+    userprofile: Option<String>,
+    home_drive: Option<String>,
+    home_path: Option<String>,
+    username: Option<String>,
+) -> Option<String> {
+    userprofile
+        .filter(|path| Path::new(path).is_absolute())
+        .or_else(|| {
+            let home = home_drive
+                .zip(home_path)
+                .map(|(drive, path)| format!("{drive}{path}"))
+                .filter(|path| Path::new(path).is_absolute());
+            home.or_else(|| {
+                username
+                    .filter(|name| {
+                        !name.is_empty()
+                            && !name.contains(['/', '\\'])
+                            && *name != "."
+                            && *name != ".."
+                    })
+                    .map(|name| format!(r"C:\Users\{name}"))
+            })
+        })
+}
+
+fn current_profile_path() -> Option<String> {
+    resolve_profile_path(
+        std::env::var("USERPROFILE").ok(),
+        std::env::var("HOMEDRIVE").ok(),
+        std::env::var("HOMEPATH").ok(),
+        std::env::var("USERNAME").ok(),
+    )
+}
+
 pub fn run() -> Result<()> {
     let exe = std::env::current_exe().context("locating larp.exe")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
+    let profile_path = current_profile_path();
+    let mut profile_path_redacted = false;
+    let mut add_file = |zip_name: String, path: &Path| {
+        profile_path_redacted |=
+            add_text_file(&mut entries, zip_name, path, profile_path.as_deref());
+    };
 
     // 1. logs\*.log beside larp
     for dir in [root.join("logs"), bin_dir.join("logs")] {
@@ -223,6 +362,7 @@ pub fn run() -> Result<()> {
         }
     }
 
+    drop(add_file);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -241,22 +381,28 @@ pub fn run() -> Result<()> {
         println!("No log files found yet.");
     }
     let kb = fs::metadata(&zip_path).map_or(0, |m| m.len()).div_ceil(1024);
-    println!("Logs zipped ({kb} KB, Windows username stripped): {}", zip_path.display());
+    println!("Logs zipped ({kb} KB): {}", zip_path.display());
+    if profile_path_redacted {
+        println!("Windows profile path redacted from included text files.");
+    } else {
+        println!(
+            "WARNING: no USERPROFILE path match was found; inspect the archive for personal paths before sharing."
+        );
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod encoding_tests {
-    use super::{add_text_file, decode_text};
+    use super::{add_text_file, decode_text, redact_profile_path, resolve_profile_path};
 
     /// A play.log written as UTF-16 LE (with its byte order mark) goes into
     /// the zip, decoded, with the profile path in it redacted. It was left
     /// out before: `fs::read_to_string` refused it and nothing said so.
     #[test]
     fn a_utf16_play_log_is_included_and_redacted() {
-        let user = std::env::var("USERNAME").expect("USERNAME, which the redaction reads");
-        assert!(user.len() >= 2, "a USERNAME the redaction acts on");
-        let text = format!(r"INFO mods: C:\Users\{user}\Larp\bin\larp.exe")
+        let profile = r"D:\Profiles\One";
+        let text = format!(r"INFO mods: {profile}\Larp\bin\larp.exe")
             + "\r\nERROR device removed\r\n";
         let mut bytes = vec![0xFF, 0xFE];
         bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
@@ -265,14 +411,124 @@ mod encoding_tests {
         let path = dir.join("play.log");
         std::fs::write(&path, &bytes).expect("the log written");
         let mut entries = Vec::new();
-        add_text_file(&mut entries, "logs/play.log".to_owned(), &path);
+        assert!(add_text_file(&mut entries, "logs/play.log".to_owned(), &path, Some(profile)));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(entries.len(), 1, "the log is in the zip");
         let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
         assert_eq!(
             got,
-            r"INFO mods: C:\Users\<user>\Larp\bin\larp.exe".to_owned()
+            r"INFO mods: <user>\Larp\bin\larp.exe".to_owned()
                 + "\r\nERROR device removed\r\n"
+        );
+    }
+
+    #[test]
+    fn profile_path_matching_handles_windows_variants_and_boundaries() {
+        assert_eq!(
+            redact_profile_path(r"log D:\Profiles\Ж\game.exe", r"d:/profiles/ж"),
+            (r"log <user>\game.exe".to_owned(), 1)
+        );
+        assert_eq!(
+            redact_profile_path(r"D:\Users\A\game.exe", r"D:\Users\A"),
+            (r"<user>\game.exe".to_owned(), 1),
+            "one-character profile names are valid"
+        );
+        assert_eq!(
+            redact_profile_path(r"D:\Users\Alice2\game.exe", r"D:\Users\Alice"),
+            (r"D:\Users\Alice2\game.exe".to_owned(), 0),
+            "do not redact a longer sibling directory"
+        );
+        assert_eq!(
+            redact_profile_path(r#"profile="D:\Users\Alice""#, r"D:\Users\Alice"),
+            (r#"profile="<user>""#.to_owned(), 1),
+            "redact a quoted profile path"
+        );
+        assert_eq!(
+            redact_profile_path(r"D:\Users\Alice, next setting", r"D:\Users\Alice"),
+            ("<user>, next setting".to_owned(), 1),
+            "redact a profile path followed by punctuation"
+        );
+        assert_eq!(
+            redact_profile_path(
+                r"D:\Users\Alice2\\game.exe",
+                r"D:\Users\Alice"
+            ),
+            (r"D:\Users\Alice2\\game.exe".to_owned(), 0)
+        );
+        assert_eq!(
+            redact_profile_path(
+                r"D:\Users\Alice\one.log and D:\Users\Alice\two.log",
+                r"D:\Users\Alice"
+            ),
+            (r"<user>\one.log and <user>\two.log".to_owned(), 2),
+            "every occurrence is redacted"
+        );
+        assert_eq!(
+            redact_profile_path("no profile path here", r"D:\Users\Alice"),
+            ("no profile path here".to_owned(), 0),
+            "a missing match is reported as zero redactions"
+        );
+        assert_eq!(
+            redact_profile_path(r"d:/profiles/ж", r"D:\Profiles\Ж"),
+            ("<user>".to_owned(), 1),
+            "case and slash styles do not matter"
+        );
+    }
+
+    #[test]
+    fn unc_profile_paths_match_repeated_and_mixed_separators() {
+        assert_eq!(
+            redact_profile_path(
+                r"\\\\SERVER//Share\\Profiles\\Alice\\game.exe",
+                r"//server/share/profiles/alice"
+            ),
+            (r"<user>\\game.exe".to_owned(), 1)
+        );
+    }
+
+    #[test]
+    fn profile_path_prefers_userprofile_over_account_name() {
+        assert_eq!(
+            resolve_profile_path(
+                Some(r"D:\Profiles\Actual".to_owned()),
+                Some("C:".to_owned()),
+                Some(r"\Users\Account".to_owned()),
+                Some("Account".to_owned())
+            ),
+            Some(r"D:\Profiles\Actual".to_owned())
+        );
+    }
+
+    #[test]
+    fn profile_path_uses_home_and_then_safe_username_fallbacks() {
+        assert_eq!(
+            resolve_profile_path(
+                None,
+                Some("D:".to_owned()),
+                Some(r"\Profiles\Custom".to_owned()),
+                Some("Account".to_owned())
+            ),
+            Some(r"D:\Profiles\Custom".to_owned())
+        );
+        assert_eq!(
+            resolve_profile_path(None, None, None, Some("Account".to_owned())),
+            Some(r"C:\Users\Account".to_owned())
+        );
+        assert_eq!(
+            resolve_profile_path(None, None, None, Some(r"..\outside".to_owned())),
+            None
+        );
+    }
+
+    #[test]
+    fn escaped_windows_paths_are_redacted() {
+        assert_eq!(
+            redact_profile_path(
+                r#"{"path":"D:\\Users\\Alice\\game.exe"}"#,
+                r"D:\Users\Alice"
+            ),
+            (r#"{"path":"<user>\\game.exe"}"#.to_owned(), 1),
+            "JSON-escaped Windows separators must not leak the profile name"
         );
     }
 
