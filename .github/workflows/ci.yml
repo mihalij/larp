@@ -178,3 +178,11 @@ jobs:
           path: target/release/larp.exe
           retention-days: 7
           if-no-files-found: error
+
+      - name: Upload AMD test build artifact from fork amd-test
+        if: github.event_name == 'push' && github.repository == 'mihalij/larp' && github.ref_name == 'amd-test' && steps.filter.outputs.code_changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-amd-test-${{ github.sha }}
+          path: target/release/larp.exe
+          retention-days: 7
