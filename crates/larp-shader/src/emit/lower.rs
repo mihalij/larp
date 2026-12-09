@@ -15953,6 +15953,10 @@ mod int_image_load_tests {
     fn nested_loop_budget_preserves_wave64_lane_pairing() {
         let previous = super::super::set_test_loop_budget(Some(65_536));
         let body = [
+            // v_mbcnt_lo_u32_b32 v7, -1, 0: code reading other lanes, which is what gives a
+            // console wave64 program the 64-lane wave size the paired form starts from
+            0xD765_0007,
+            0x0001_00C1,
             0xBF80_0000, // s_nop 0: keep the outer loop header off program entry
             0xBF06_0100, // s_cmp_eq_u32 s0, s1: dynamic root-constant condition
             0xBF06_0100, // s_cmp_eq_u32 s0, s1: inner-loop condition
