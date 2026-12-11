@@ -1786,6 +1786,9 @@ impl Module {
     /// the NVIDIA Linux driver crashed compiling what it made of them; the
     /// module is not reshaped for those builds.
     pub fn single_latches(&mut self) {
+        if !self.has_reachable_cycle() {
+            return;
+        }
         let analysis = self.analyze();
         let split = self.split_shared_latches(&analysis.0, &analysis.2);
         if split {
@@ -1887,6 +1890,42 @@ impl Module {
                 };
             }
         }
+    }
+
+    /// Whether a cycle is reachable from the entry block. An acyclic CFG
+    /// cannot have a back edge, so `single_latches` can skip dominator analysis.
+    fn has_reachable_cycle(&self) -> bool {
+        let n = self.blocks.len();
+        if n == 0 {
+            return false;
+        }
+        if n == 1 {
+            return successors(self.blocks[0].term).contains(&0);
+        }
+
+        // 0 = unvisited, 1 = on the DFS stack, 2 = finished.
+        let mut state = vec![0u8; n];
+        let mut stack = vec![(0usize, 0usize)];
+        state[0] = 1;
+        while let Some(top) = stack.last_mut() {
+            let (block, next) = *top;
+            top.1 += 1;
+            match successors(self.blocks[block].term).get(next) {
+                Some(&successor) => match state[successor] {
+                    1 => return true,
+                    0 => {
+                        state[successor] = 1;
+                        stack.push((successor, 0));
+                    }
+                    _ => {}
+                },
+                None => {
+                    state[block] = 2;
+                    stack.pop();
+                }
+            }
+        }
+        false
     }
 
     /// Reverse postorder from the entry, predecessors, immediate dominators
@@ -2546,6 +2585,39 @@ mod tests {
             let expected: Vec<u8> = w_ref.words.iter().flat_map(|w| w.to_le_bytes()).collect();
             assert_eq!(got, expected);
         }
+    }
+
+    #[test]
+    fn reachable_cycle_check_skips_acyclic_and_unreachable_loops() {
+        let mut empty = Module::default();
+        assert!(!empty.has_reachable_cycle());
+        empty.single_latches();
+
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let exit = m.new_block();
+        let unreachable_loop = m.new_block();
+        m.terminate(entry, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+        m.terminate(unreachable_loop, Term::Br(unreachable_loop));
+        assert!(!m.has_reachable_cycle());
+        let block_count = m.blocks.len();
+        m.single_latches();
+        assert_eq!(
+            m.blocks.len(),
+            block_count,
+            "unreachable loops must not trigger latch rewriting"
+        );
+
+        let mut cyclic = Module::default();
+        let entry = cyclic.new_block();
+        let header = cyclic.new_block();
+        let exit = cyclic.new_block();
+        let condition = cyclic.bool(true);
+        cyclic.terminate(entry, Term::Br(header));
+        cyclic.terminate(header, Term::CondBr(condition, header, exit));
+        cyclic.terminate(exit, Term::Ret);
+        assert!(cyclic.has_reachable_cycle());
     }
 
     #[test]
