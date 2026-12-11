@@ -614,6 +614,31 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+/// Appends `len` bytes read from title address `src` onto `buf` without
+/// zero-filling first on the `safecopy::copy_known` fast path.
+/// Returns the starting offset in `buf`.
+#[inline]
+fn take_into_vec(src: usize, buf: &mut Vec<u8>, len: usize) -> usize {
+    let off = buf.len();
+    buf.reserve(len);
+    // SAFETY: `buf.reserve(len)` guarantees at least `len` spare bytes at
+    // `buf.as_mut_ptr().add(off)`.
+    let dst = unsafe { buf.as_mut_ptr().add(off) };
+    if crate::safecopy::copy_known(src as *const u8, dst, len) {
+        // SAFETY: `copy_known` returned true only after initializing all `len` bytes at `dst`.
+        unsafe { buf.set_len(off + len) };
+        return off;
+    }
+    count(FAULTED, 1);
+    // Cold fallback: zero-initialize before exposing `&mut [u8]` to `read_title`.
+    buf.resize(off + len, 0);
+    let into = &mut buf[off..off + len];
+    if !crate::host::read_title(src as *const u8, into) {
+        into.fill(0);
+    }
+    off
+}
+
 /// Whether a consecutive queued copy `(arena, offset, at, len)` from the same
 /// staging arena buffer can be coalesced into the previous entry `(prev_arena,
 /// prev_offset, prev_at, prev_len, prev_pieces)` without introducing any gap.
@@ -798,10 +823,7 @@ impl Feed {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
             }
-            let scratch_off = self.scratch.len();
-            self.scratch.resize(scratch_off + byte_len, 0);
-            // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            let scratch_off = take_into_vec(from, &mut self.scratch, byte_len);
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
@@ -2964,6 +2986,16 @@ mod tests {
         );
         assert!(!feed.flag.load(Ordering::Acquire));
         assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
+    }
+
+    #[test]
+    fn take_into_vec_appends_bytes_without_changing_prefix() {
+        let source = b"heapfeed scratch";
+        let mut buf = vec![0xA5, 0x5A];
+        let offset = take_into_vec(source.as_ptr() as usize, &mut buf, source.len());
+        assert_eq!(offset, 2);
+        assert_eq!(&buf[..offset], &[0xA5, 0x5A]);
+        assert_eq!(&buf[offset..], source);
     }
 
     #[test]
