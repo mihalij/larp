@@ -1,0 +1,54 @@
+name: Windows diagnostics build
+run-name: "Diagnostics build for #${{ inputs.issue || 'manual' }} @ ${{ github.sha }}"
+
+on:
+  # Manual-only so maintainers can provide a diagnostics binary without
+  # running untrusted pull-request code or exposing the trusted PR artifact gate.
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: "Related issue number (for example 5893; omit the #)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagnostics-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # The diagnostic binary is intended to be built from the reviewed upstream
+    # main branch. Select "main" in the workflow dispatch UI.
+    if: github.ref == 'refs/heads/main'
+    name: Build diagnostics executable
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out selected main revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build workspace with diagnostics enabled
+        run: cargo build --release --workspace --features diagnostics
+
+      - name: Upload diagnostics executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-diagnostics-${{ inputs.issue || 'manual' }}-${{ github.run_number }}-${{ github.sha }}
+          path: target/release/larp.exe
+          if-no-files-found: error
+          retention-days: 7
